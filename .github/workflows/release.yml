@@ -6,6 +6,7 @@ on:
       - '.github/workflows/release.yml'
       - 'scripts/**'
       - 'tests/**'
+      - 'nodctl'
   schedule:
     - cron: '23 */4 * * *'
   workflow_dispatch:
@@ -32,6 +33,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Test distribution scripts on every run
+        run: |
+          bash -n nodctl
+          bash -n scripts/build.sh
+          python3 -m venv .venv
+          .venv/bin/pip install 'PyYAML==6.0.2'
+          .venv/bin/python -m unittest discover -s tests
       - name: Resolve official upstream release
         id: release
         env:
@@ -102,12 +110,16 @@ jobs:
           sha256sum nod-docker-linux-amd64.tar.gz > nod-docker-linux-amd64.tar.gz.sha256
       - name: Smoke-test registry deployment
         run: |
-          cd bundle
+          umask 077
+          mkdir smoke-deployment
+          python3 scripts/extract_bundle.py nod-docker-linux-amd64.tar.gz smoke-deployment
+          cd smoke-deployment
           sh setup.sh
           docker compose pull
           trap 'docker compose down --volumes' EXIT
           docker compose up -d --no-build --wait --wait-timeout 180
           test "$(docker compose exec -T server node -p 'process.env.NOD_APP_VERSION')" = "$REVISION"
+          docker compose exec -T server node -e 'fetch("http://runtime:2375/_ping", {signal: AbortSignal.timeout(5000)}).then(async r => { if (!r.ok || (await r.text()) !== "OK") process.exit(1) }).catch(() => process.exit(1))'
           docker compose ps
       - name: Promote latest and publish the tested deployment
         env:

@@ -60,6 +60,27 @@ alias nod-update='(cd ~/dockerapps/nod-docker && ./nodctl update)'
 
 To update the management scripts themselves, run `git pull --ff-only` within the nod-docker clone. The normal application update does not need a Git checkout of upstream, Node.js, pnpm, or a local Docker build.
 
+## Troubleshooting: runtime restarts with EACCES
+
+Early versions of the installer extracted the public Docker proxy script with owner-only permissions. The runtime intentionally drops capabilities and cannot read that file. Update the management scripts and start again:
+
+```bash
+cd ~/dockerapps/nod-docker
+git pull --ff-only
+./nodctl start
+```
+
+The installer now sets readable permissions on the two non-secret bind mounts (docker-proxy.mjs and Caddyfile) and checks that the runtime proxy answers from the server. If an existing runtime is still restarting, recreate only that container:
+
+```bash
+cd ~/dockerapps/nod-docker/deployment
+chmod 644 docker-proxy.mjs
+docker compose up -d --no-deps --force-recreate runtime
+docker compose logs --tail 30 runtime
+```
+
+Do not loosen .env or backup permissions, add container capabilities, or expose the runtime port.
+
 ## Other commands
 
 ```bash

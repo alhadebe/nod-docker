@@ -52,26 +52,7 @@ PY
   actual=$(sha256sum "$stage/$ASSET" | cut -d ' ' -f1)
   [[ "$actual" == "$hash" ]] || die 'Release checksum mismatch.'
   mkdir "$stage/bundle"
-  # Only extract the expected flat, regular files; never allow links or paths.
-  python3 - "$stage/$ASSET" "$stage/bundle" <<'PY'
-import pathlib, shutil, sys, tarfile
-required = {".env.example", "Caddyfile", "docker-proxy.mjs", "setup.sh", "backup.sh", "restore.sh",
-            "compose.yaml", "source-revision", "version", "architecture", "images.json", "LICENSE"}
-allowed = required | {"NOTICE", "NOTICE.txt", "NOTICE.md"}
-seen = set()
-with tarfile.open(sys.argv[1], "r:gz") as archive:
-    for m in archive:
-        if m.name in {".", "./"} and m.isdir():
-            continue
-        name = m.name.removeprefix("./")
-        if name not in allowed or name in seen or not m.isfile() or m.size > 20 * 1024 * 1024:
-            raise ValueError(f"Unexpected archive entry: {m.name}")
-        seen.add(name)
-        with archive.extractfile(m) as source, (pathlib.Path(sys.argv[2]) / name).open("xb") as dest:
-            shutil.copyfileobj(source, dest)
-if not required <= seen:
-    raise ValueError("Incomplete deployment bundle")
-PY
+  python3 "$ROOT/scripts/extract_bundle.py" "$stage/$ASSET" "$stage/bundle"
   [[ $(cat "$stage/bundle/version") == "${tag#nod-v}" ]] || die 'Release version does not match bundle.'
   [[ $(cat "$stage/bundle/architecture") == amd64 ]] || die 'Wrong architecture.'
   [[ $(cat "$stage/bundle/source-revision") =~ ^[a-f0-9]{40}$ ]] || die 'Invalid source revision.'
@@ -91,8 +72,31 @@ pull_candidate() {
   compose "$stage/bundle" config --quiet
   compose "$stage/bundle" pull
 }
+repair_mount_permissions() {
+  local file
+  for file in docker-proxy.mjs Caddyfile; do
+    [[ -f "$DEPLOY/$file" && ! -L "$DEPLOY/$file" ]] ||
+      die "Missing regular deployment file: $file"
+    chmod 0644 "$DEPLOY/$file" || return
+  done
+}
+probe_runtime() {
+  # Compose's service_started condition does not prove the proxy can read its
+  # bind mount or that it is answering requests from the Nod server.
+  local attempt
+  for attempt in {1..10}; do
+    if compose "$DEPLOY" exec -T server node -e 'fetch("http://runtime:2375/_ping", {signal: AbortSignal.timeout(3000)}).then(async r => { if (!r.ok || (await r.text()) !== "OK") process.exit(1) }).catch(() => process.exit(1))'; then
+      return 0
+    fi
+    sleep 2
+  done
+  echo 'Nod runtime proxy did not respond. Inspect: docker compose logs runtime (in deployment/).' >&2
+  return 1
+}
 start() {
+  repair_mount_permissions || return
   compose "$DEPLOY" up -d --no-build --wait --wait-timeout 180 "$@" || return
+  probe_runtime || return
   compose "$DEPLOY" ps
 }
 activate() {
