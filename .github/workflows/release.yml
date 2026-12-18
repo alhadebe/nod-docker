@@ -1,0 +1,128 @@
+name: Build official Nod release
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/release.yml'
+      - 'scripts/**'
+      - 'tests/**'
+  schedule:
+    - cron: '23 */4 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Official upstream tag (blank = latest stable)'
+        type: string
+        required: false
+permissions:
+  contents: read
+concurrency:
+  group: nod-release
+  cancel-in-progress: false
+jobs:
+  select:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
+      revision: ${{ steps.release.outputs.revision }}
+      skip: ${{ steps.release.outputs.skip }}
+      latest: ${{ steps.release.outputs.latest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Resolve official upstream release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: python3 scripts/release.py
+  build:
+    needs: select
+    if: needs.select.outputs.skip != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: write
+      packages: write
+    env:
+      REVISION: ${{ needs.select.outputs.revision }}
+      VERSION: ${{ needs.select.outputs.version }}
+      RELEASE_TAG: ${{ needs.select.outputs.tag }}
+      IS_LATEST: ${{ needs.select.outputs.latest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: n8n-io/nod
+          ref: ${{ needs.select.outputs.revision }}
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24.21.0'
+      - name: Prepare runner
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost
+          df -h
+          python3 -m venv .venv
+          .venv/bin/pip install 'PyYAML==6.0.2'
+          .venv/bin/python -m unittest discover -s tests
+      - name: Build from exact release source
+        working-directory: upstream
+        run: bash ../scripts/build.sh
+      - name: Test upstream native self-host stack
+        working-directory: upstream
+        env:
+          NOD_IMAGE_TAG: ${{ needs.select.outputs.revision }}
+        run: node deployment/self-host/check.mjs
+      - name: Publish versioned container images
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          for service in server browser workspace; do
+            ref="ghcr.io/$owner/nod-$service:$VERSION"
+            docker tag "nod-$service:$REVISION" "$ref"
+            docker push "$ref" | tee "$service.push"
+            digest=$(sed -nE 's/.*digest: (sha256:[a-f0-9]{64}).*/\1/p' "$service.push" | tail -1)
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            printf '%s' "ghcr.io/$owner/nod-$service@$digest" > "$service.ref"
+          done
+          python3 -c 'import json; from pathlib import Path; print(json.dumps({s: Path(s+".ref").read_text() for s in ("server","browser","workspace")}))' > images.json
+      - name: Generate matching deployment
+        run: |
+          .venv/bin/python scripts/bundle.py upstream bundle "$VERSION" "$REVISION" images.json
+          tar -czf nod-docker-linux-amd64.tar.gz -C bundle .
+          sha256sum nod-docker-linux-amd64.tar.gz > nod-docker-linux-amd64.tar.gz.sha256
+      - name: Smoke-test registry deployment
+        run: |
+          cd bundle
+          sh setup.sh
+          docker compose pull
+          trap 'docker compose down --volumes' EXIT
+          docker compose up -d --no-build --wait --wait-timeout 180
+          test "$(docker compose exec -T server node -p 'process.env.NOD_APP_VERSION')" = "$REVISION"
+          docker compose ps
+      - name: Promote latest and publish the tested deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          if [[ "$IS_LATEST" == true ]]; then
+            for service in server browser workspace; do
+              docker tag "nod-$service:$REVISION" "ghcr.io/$owner/nod-$service:latest"
+              docker push "ghcr.io/$owner/nod-$service:latest"
+            done
+          fi
+          printf 'Unofficial self-hosted containers built from the official Nod release %s.\n\nSource revision: `%s`\n\nUpstream: https://github.com/n8n-io/nod/releases/tag/%s\n\nDeployment references the tested image digests. Linux amd64 only.\n' "$RELEASE_TAG" "$REVISION" "$RELEASE_TAG" > release-notes.md
+          gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" --title "Nod $VERSION (self-hosted Docker)" --notes-file release-notes.md --latest="$IS_LATEST" nod-docker-linux-amd64.tar.gz nod-docker-linux-amd64.tar.gz.sha256
+      - name: Clean registry login
+        if: always()
+        run: docker logout ghcr.io || true

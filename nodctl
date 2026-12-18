@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+DEPLOY="$ROOT/deployment"
+REPO=alhadebe/nod-docker
+ASSET=nod-docker-linux-amd64.tar.gz
+stage=
+trap 'if [[ -n "$stage" ]]; then rm -rf -- "$stage"; fi' EXIT
+
+die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+usage() {
+  echo 'Usage: ./nodctl {install [nod-vX.Y.Z]|start|update|status|logs|stop|backup|migrate /path/to/nod/deployment/self-host}'
+}
+compose() {
+  local dir=$1
+  shift
+  docker compose --project-directory "$dir" --file "$dir/compose.yaml" --env-file "$dir/.env" "$@"
+}
+require_env() {
+  [[ -f "$1/.env" && ! -L "$1/.env" ]] || die "Missing regular .env in $1"
+  [[ $(grep -Ec '^COMPOSE_PROJECT_NAME=[a-z0-9][a-z0-9_-]*$' "$1/.env") == 1 ]] ||
+    die "Expected one explicit Compose project name in $1/.env"
+}
+require_install() {
+  [[ -f "$DEPLOY/version" && -f "$DEPLOY/compose.yaml" ]] || die 'Run ./nodctl install first.'
+  require_env "$DEPLOY"
+}
+download() {
+  local tag=${1:-} endpoint base hash actual
+  [[ $(uname -m) == x86_64 ]] || die 'Only Linux amd64 is supported.'
+  [[ -z "$tag" || "$tag" =~ ^nod-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'Use nod-vX.Y.Z.'
+  stage=$(mktemp -d "$ROOT/.stage.XXXXXXXX")
+  endpoint="https://api.github.com/repos/$REPO/releases/latest"
+  [[ -z "$tag" ]] || endpoint="https://api.github.com/repos/$REPO/releases/tags/$tag"
+  curl -fsSL --retry 3 --connect-timeout 15 "$endpoint" -o "$stage/release.json" ||
+    die 'Could not retrieve a published build. Check GitHub Actions and Releases.'
+  tag=$(python3 - "$stage/release.json" <<'PY'
+import json, re, sys
+r = json.load(open(sys.argv[1]))
+assert r["draft"] is False and r["prerelease"] is False and r["published_at"]
+assert re.fullmatch(r"nod-v[0-9]+\.[0-9]+\.[0-9]+", r["tag_name"])
+print(r["tag_name"])
+PY
+)
+  base="https://github.com/$REPO/releases/download/$tag"
+  for name in "$ASSET" "$ASSET.sha256"; do
+    curl -fsSL --retry 3 --connect-timeout 15 "$base/$name" -o "$stage/$name"
+  done
+  read -r hash _ < "$stage/$ASSET.sha256"
+  [[ "$hash" =~ ^[a-f0-9]{64}$ ]] || die 'Invalid release checksum.'
+  actual=$(sha256sum "$stage/$ASSET" | cut -d ' ' -f1)
+  [[ "$actual" == "$hash" ]] || die 'Release checksum mismatch.'
+  mkdir "$stage/bundle"
+  # Only extract the expected flat, regular files; never allow links or paths.
+  python3 - "$stage/$ASSET" "$stage/bundle" <<'PY'
+import pathlib, shutil, sys, tarfile
+required = {".env.example", "Caddyfile", "docker-proxy.mjs", "setup.sh", "backup.sh", "restore.sh",
+            "compose.yaml", "source-revision", "version", "architecture", "images.json", "LICENSE"}
+allowed = required | {"NOTICE", "NOTICE.txt", "NOTICE.md"}
+seen = set()
+with tarfile.open(sys.argv[1], "r:gz") as archive:
+    for m in archive:
+        if m.name in {".", "./"} and m.isdir():
+            continue
+        name = m.name.removeprefix("./")
+        if name not in allowed or name in seen or not m.isfile() or m.size > 20 * 1024 * 1024:
+            raise ValueError(f"Unexpected archive entry: {m.name}")
+        seen.add(name)
+        with archive.extractfile(m) as source, (pathlib.Path(sys.argv[2]) / name).open("xb") as dest:
+            shutil.copyfileobj(source, dest)
+if not required <= seen:
+    raise ValueError("Incomplete deployment bundle")
+PY
+  [[ $(cat "$stage/bundle/version") == "${tag#nod-v}" ]] || die 'Release version does not match bundle.'
+  [[ $(cat "$stage/bundle/architecture") == amd64 ]] || die 'Wrong architecture.'
+  [[ $(cat "$stage/bundle/source-revision") =~ ^[a-f0-9]{40}$ ]] || die 'Invalid source revision.'
+  printf 'Selected Nod %s (%s)\n' "${tag#nod-v}" "$(cat "$stage/bundle/source-revision")"
+}
+backup() {
+  local dir=$1
+  local target
+  mkdir -p "$ROOT/backups"
+  target=$(mktemp -d "$ROOT/backups/$(date -u +%Y%m%dT%H%M%SZ).XXXXXXXX")
+  sh "$dir/backup.sh" "$target/data"
+  [[ -f "$target/data/complete" ]] || die 'Backup did not complete.'
+  BACKUP="$target"
+  printf 'Backup: %s/data\n' "$BACKUP"
+}
+pull_candidate() {
+  compose "$stage/bundle" config --quiet
+  compose "$stage/bundle" pull
+}
+start() {
+  compose "$DEPLOY" up -d --no-build --wait --wait-timeout 180 "$@" || return
+  compose "$DEPLOY" ps
+}
+activate() {
+  # Keep the former deployment configuration and data backup. A failed upgrade
+  # might have migrated the database, so never auto-downgrade its containers.
+  if [[ -e "$DEPLOY" ]]; then mv -- "$DEPLOY" "$BACKUP/previous-deployment"; fi
+  mv -- "$stage/bundle" "$DEPLOY"
+  if ! start --force-recreate; then
+    die "Start did not succeed. Inspect ./nodctl logs. Backup kept in $BACKUP; do not downgrade blindly."
+  fi
+}
+if [[ $# -eq 0 ]]; then usage; exit 1; fi
+for cmd in docker curl python3 sha256sum flock; do command -v "$cmd" >/dev/null || die "Missing $cmd"; done
+docker compose version >/dev/null
+# Configuration comes from .env, not overrides that could select another project.
+if env | grep -E '^(COMPOSE_(PROJECT_NAME|FILE|ENV_FILES|PROFILES)|NOD_(ENV_FILE|AUTH_TOKEN|VAULT_KEY|POSTGRES_PASSWORD))=' >/dev/null; then
+  die 'Unset exported Compose project/config and Nod secret overrides; use deployment/.env.'
+fi
+exec 9>"$ROOT/.nodctl.lock"
+flock -n 9 || die 'Another nodctl operation is running.'
+action=$1
+shift
+case "$action" in
+  install)
+    [[ $# -le 1 ]] || die 'Usage: ./nodctl install [nod-vX.Y.Z]'
+    [[ ! -e "$DEPLOY" ]] || die 'Deployment already exists; use update.'
+    download "${1:-}"
+    sh "$stage/bundle/setup.sh"
+    mv -- "$stage/bundle" "$DEPLOY"
+    echo 'Edit deployment/.env for your port and public URL, then run ./nodctl start.'
+    ;;
+  start) require_install; start ;;
+  stop) require_install; compose "$DEPLOY" stop ;;
+  status)
+    require_install
+    printf 'Installed Nod %s (%s)\n' "$(cat "$DEPLOY/version")" "$(cat "$DEPLOY/source-revision")"
+    compose "$DEPLOY" ps ;;
+  logs) require_install; compose "$DEPLOY" logs --tail 100 server ;;
+  backup) require_install; backup "$DEPLOY" ;;
+  update)
+    [[ $# == 0 ]] || die 'Update selects the latest published stable release.'
+    require_install
+    download
+    current=$(cat "$DEPLOY/version")
+    next=$(cat "$stage/bundle/version")
+    if [[ "$current" == "$next" ]]; then echo "Already on $current"; exit 0; fi
+    python3 - "$current" "$next" <<'PY'
+import sys
+a, b = [tuple(map(int, v.split("."))) for v in sys.argv[1:]]
+if b <= a:
+    raise SystemExit("Refusing automatic downgrade")
+PY
+    cp -- "$DEPLOY/.env" "$stage/bundle/.env"
+    pull_candidate
+    backup "$DEPLOY"
+    activate
+    ;;
+  migrate)
+    [[ $# == 1 ]] || die 'Usage: ./nodctl migrate /path/to/nod/deployment/self-host'
+    [[ ! -e "$DEPLOY" ]] || die 'Deployment already exists.'
+    old=$(cd -- "$1" && pwd)
+    require_env "$old"
+    [[ -f "$old/backup.sh" && -f "$old/compose.yaml" ]] || die 'Existing upstream backup/Compose files required.'
+    command -v git >/dev/null || die 'Install git for migration.'
+    [[ -z $(git -C "$old" status --porcelain --untracked-files=no) ]] || die 'Source checkout has tracked modifications; review manually.'
+    download
+    revision=$(cat "$stage/bundle/source-revision")
+    if ! git -C "$old" cat-file -e "$revision^{commit}" 2>/dev/null; then
+      git -C "$old" fetch --no-tags https://github.com/n8n-io/nod.git "$revision"
+    fi
+    git -C "$old" merge-base --is-ancestor HEAD "$revision" ||
+      die 'Existing checkout is ahead of or divergent from the stable release. Wait for a newer release; do not downgrade.'
+    cp -- "$old/.env" "$stage/bundle/.env"
+    pull_candidate
+    backup "$old"
+    mkdir "$BACKUP/original-config"
+    cp -- "$old/.env" "$old/compose.yaml" "$BACKUP/original-config/"
+    activate
+    echo "Original source checkout remains at $old. Manage this project only using nodctl now."
+    ;;
+  *) usage; exit 1 ;;
+esac

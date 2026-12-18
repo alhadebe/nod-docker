@@ -1,0 +1,15 @@
+/deployment/
+/backups/
+/.stage.*
+/.nodctl.lock
+/upstream/
+/bundle/
+/.venv/
+__pycache__/
+*.pyc
+.env
+*.push
+*.ref
+/images.json
+/nod-docker-linux-amd64.tar.gz*
+/release-notes.md
